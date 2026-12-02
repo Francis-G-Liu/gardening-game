@@ -1,328 +1,309 @@
-// Game state and rules for Sunpatch Hollow: a fresh year, the four tools
-// (plant, water, harvest, clear), the shop, and the overnight growth step
-// where watered crops grow, dry ones stall, and the season turns.
+// Thistledown Acres — game state and the rules of a day.
+//
+// The garden is 24 beds in 6 columns and 4 rows. Two rows start open; the
+// southern rows are rough grass until the gardener pays to clear them, so
+// expansion is part of the economy rather than a given. Each plot carries
+// its own soil: moisture (0-3) that survives the night, fertility from
+// compost, a count of dry nights before wilting, and a pest clock. The
+// player's verbs — plant, water, fertilize, spray, harvest, clear — live
+// here as plain functions over the state, so the screenshot scenes and the
+// self-test drive exactly the rules the player does.
 
-import {
-  CROPS, CROP_BY_ID, SEASONS, TOTAL_DAYS, DAYS_PER_SEASON,
-  seasonIndexOfDay, dayInSeason, isRipe, sellPriceToday, growthRate,
-} from './crops.js';
+import { CROPS, CROP_BY_ID, TOTAL_DAYS, seasonOfDay, seasonGrowthRate, isRipe } from './crops.js';
+import { rollWeather, weatherById } from './weather.js';
 
-export const PLOT_COLS = 4;
-export const PLOT_ROWS = 4;
-export const PLOT_COUNT = PLOT_COLS * PLOT_ROWS;
-export const MAX_ENERGY = 12;
-export const DAY_START_MIN = 8 * 60;
-export const DAY_END_MIN = 20 * 60;
-export const ACTION_MINUTES = 35;
-export const COMPOST_PRICE = 25;
-export const BIG_CAN_PRICE = 60;
+export const COLS = 6;
+export const ROWS = 4;
+export const PLOT_COUNT = COLS * ROWS;
+export const ENERGY_PER_DAY = 14;
+export const MAX_MOISTURE = 3;
+export const ROW_CLEAR_COST = [0, 0, 60, 120]; // rows 3 and 4 start rough
 
-export const TOOLS = [
-  { id: 'plant', name: 'Plant', key: 'Q/E' },
-  { id: 'water', name: 'Water', key: 'Q/E' },
-  { id: 'harvest', name: 'Harvest', key: 'Q/E' },
-  { id: 'clear', name: 'Clear', key: 'Q/E' },
-];
-
-export const GOALS = [
-  { id: 'earn', name: 'Earn 300 coins', target: 300, read: (s) => s.earnedTotal },
-  { id: 'harvest', name: 'Harvest 24 crops', target: 24, read: (s) => s.harvestedTotal },
-  { id: 'pumpkin', name: 'Grow a Moon Pumpkin', target: 1, read: (s) => s.pumpkinsGrown },
-  { id: 'winter', name: 'Garden into Winter', target: 1, read: (s) => (seasonIndexOfDay(s.day) >= 3 ? 1 : 0) },
-];
-
-/** A small deterministic random generator so screenshot scenes repeat. */
-export function mulberry32(seed) {
+/** A small seeded rng (mulberry32) so a seed always grows the same year. */
+export function makeRng(seed) {
   let a = seed >>> 0;
-  return function next() {
-    a += 0x6d2b79f5;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return function rng() {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function emptyPlot() {
-  return { crop: null, growth: 0, moisture: 0, dryDays: 0, wilted: false, compost: false, plantedDay: 0 };
-}
-
-function emptyCounts() {
-  return Object.fromEntries(CROPS.map((c) => [c.id, 0]));
-}
-
-/** A brand-new year: Spring Day 1, a purse of coins, and a starter seed pouch. */
-export function createState(seed = 1) {
-  const rng = mulberry32(seed);
-  const state = {
-    mode: 'title',
-    rng,
-    time: 0,
-    day: 1,
-    clockMin: DAY_START_MIN,
-    energy: MAX_ENERGY,
-    coins: 40,
-    earnedTotal: 0,
-    harvestedTotal: 0,
-    pumpkinsGrown: 0,
-    seeds: { ...emptyCounts(), radish: 4, pea: 3, tomato: 2, kale: 1 },
-    basket: emptyCounts(),
-    plots: Array.from({ length: PLOT_COUNT }, emptyPlot),
-    selected: 5,
-    hover: -1,
-    tool: 'plant',
-    seedSel: 'radish',
-    weather: 'sunny',
-    message: 'Welcome to Sunpatch Hollow. Plant a seed to begin.',
-    banner: '',
-    bannerUntil: 0,
-    gardener: { x: 0, y: 0, tx: 0, ty: 0, watering: 0, harvesting: 0, facing: 1 },
-    particles: [],
-    floaters: [],
-    upgrades: { bigCan: false },
-    compostHeld: 0,
-    score: 0,
-    won: false,
-    lastNight: [],
+/** One empty bed: dry, unfed, uninfested, maybe still rough grass. */
+export function makePlot(row) {
+  return {
+    crop: null, growth: 0, moisture: 0, fertility: 0,
+    dryNights: 0, pest: 0, wilted: false, quality: 0,
+    locked: ROW_CLEAR_COST[row] > 0, pop: 0,
   };
-  rollWeather(state);
+}
+
+/** The year's four goals; meet them all to finish as Master Gardener. */
+export function makeGoals() {
+  return [
+    { id: 'earn', label: 'Earn 1000 coins', target: 1000, value: 0 },
+    { id: 'orders', label: 'Complete 6 orders', target: 6, value: 0 },
+    { id: 'starfruit', label: 'Harvest a Starfruit', target: 1, value: 0 },
+    { id: 'winter', label: 'Garden into Winter', target: 31, value: 1 },
+  ];
+}
+
+/** A fresh year: Day 1 of Spring, 60 coins, a handful of seeds. */
+export function newGame(seed = 1) {
+  const rng = makeRng(seed);
+  const plots = [];
+  for (let r = 0; r < ROWS; r += 1) {
+    for (let c = 0; c < COLS; c += 1) plots.push(makePlot(r));
+  }
+  const seeds = {};
+  for (const crop of CROPS) seeds[crop.id] = 0;
+  seeds.radish = 4; seeds.carrot = 3; seeds.pea = 3; seeds.kale = 2;
+
+  const state = {
+    rng, seed,
+    day: 1, year: 1, clockMin: 7 * 60, energy: ENERGY_PER_DAY,
+    coins: 60, earnedTotal: 0, harvestedTotal: 0, ordersDone: 0,
+    reputation: 0, plots, seeds,
+    basket: [], // items: { crop, quality } quality 0 plain, 1 silver, 2 gold
+    compost: 2, spray: 2,
+    upgrades: { bigCan: false, sprinkler: false, scarecrow: false, satchel: false },
+    tool: 'plant', seedSel: 'radish', selected: 0,
+    weather: 'sunny', forecast: 'sunny',
+    market: {}, marketPrev: {},
+    orders: [], goals: makeGoals(),
+    gardener: { x: 120, y: 300, tx: 120, ty: 300, facing: 1, watering: 0, harvesting: 0, walkPhase: 0 },
+    particles: [], floaters: [], toasts: [],
+    time: 0, mode: 'title', banner: '', bannerUntil: -1,
+    message: 'Welcome to Thistledown Acres. Plant a seed to begin.',
+    nightReport: null, wonYear: false, frozen: false,
+  };
+  state.weather = rollWeather(seasonOfDay(1).id, rng);
+  state.forecast = rollWeather(seasonOfDay(2).id, rng);
+  for (const crop of CROPS) { state.market[crop.id] = 1; state.marketPrev[crop.id] = 1; }
   return state;
 }
 
-export function seasonOf(state) {
-  return SEASONS[seasonIndexOfDay(state.day)];
+/** The plot at grid column/row, or null outside the garden. */
+export function plotAt(state, col, row) {
+  if (col < 0 || col >= COLS || row < 0 || row >= ROWS) return null;
+  return state.plots[row * COLS + col];
 }
 
-export function seasonDayOf(state) {
-  return dayInSeason(state.day);
+/** Spend one energy and 35 minutes of daylight; false when spent out. */
+export function spendEnergy(state) {
+  if (state.energy <= 0) return false;
+  state.energy -= 1;
+  state.clockMin = Math.min(19 * 60, state.clockMin + 35);
+  return true;
 }
 
-export const WEATHER = {
-  sunny: { name: 'Sunny', note: 'A fine day to garden.' },
-  rain: { name: 'Rainy', note: 'Rain waters every bed tonight.' },
-  cloudy: { name: 'Cloudy', note: 'Soft light, gentle growth.' },
-  heat: { name: 'Heatwave', note: 'Beds dry out twice as fast tonight.' },
-  frost: { name: 'Frosty', note: 'Frost slows growth unless beds are watered.' },
-};
-
-/** Pick tomorrow's weather from the season's character. */
-export function rollWeather(state) {
-  const season = seasonOf(state).id;
-  const r = state.rng();
-  if (season === 'winter') state.weather = r < 0.45 ? 'frost' : r < 0.65 ? 'rain' : 'cloudy';
-  else if (season === 'summer') state.weather = r < 0.2 ? 'heat' : r < 0.35 ? 'rain' : r < 0.5 ? 'cloudy' : 'sunny';
-  else if (season === 'spring') state.weather = r < 0.3 ? 'rain' : r < 0.5 ? 'cloudy' : 'sunny';
-  else state.weather = r < 0.25 ? 'rain' : r < 0.5 ? 'cloudy' : 'sunny';
-  return state.weather;
+/** Plant the selected seed packet in an empty, cleared bed. */
+export function plantSeed(state, index) {
+  const plot = state.plots[index];
+  const cropId = state.seedSel;
+  if (plot.locked) return 'That row is rough grass. Clear it from the shop first.';
+  if (plot.crop) return 'That bed is already growing something.';
+  if (state.seeds[cropId] <= 0) return `No ${CROP_BY_ID[cropId].name} seeds left. Buy more with B.`;
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  state.seeds[cropId] -= 1;
+  plot.crop = cropId; plot.growth = 0; plot.dryNights = 0;
+  plot.pest = 0; plot.wilted = false; plot.quality = 0; plot.pop = 1;
+  return `Planted ${CROP_BY_ID[cropId].name}. Water it before night.`;
 }
 
-function say(state, text) {
-  state.message = text;
+/** Water a bed to brimming; the Big Copper Can splashes its neighbours too. */
+export function waterPlot(state, index) {
+  const plot = state.plots[index];
+  if (plot.locked) return 'Rough grass needs no water. Clear the row first.';
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  plot.moisture = MAX_MOISTURE;
+  if (state.upgrades.bigCan) {
+    const col = index % COLS; const row = Math.floor(index / COLS);
+    for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const near = plotAt(state, col + dc, row + dr);
+      if (near && !near.locked) near.moisture = Math.max(near.moisture, 2);
+    }
+  }
+  state.gardener.watering = 1.1;
+  return plot.crop ? 'Watered. The soil drinks it in.' : 'Watered the empty bed. It will hold for a seed.';
 }
 
-function spendEffort(state) {
-  state.energy = Math.max(0, state.energy - 1);
-  state.clockMin = Math.min(DAY_END_MIN, state.clockMin + ACTION_MINUTES);
+/** Work a bag of compost into a bed: faster growth, a chance of star quality. */
+export function fertilizePlot(state, index) {
+  const plot = state.plots[index];
+  if (plot.locked) return 'Clear the row before feeding it.';
+  if (!plot.crop || plot.wilted) return 'Compost wants a living crop to feed.';
+  if (state.compost <= 0) return 'No compost left. Buy a bag in the shop.';
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  state.compost -= 1;
+  plot.fertility = 2;
+  return 'Compost worked in. Tonight it grows hungry and strong.';
 }
 
-export function canAct(state) {
-  return state.mode === 'play' && state.energy > 0 && state.clockMin < DAY_END_MIN;
+/** Spray a pest-ridden bed clean before the infestation spreads. */
+export function sprayPlot(state, index) {
+  const plot = state.plots[index];
+  if (!plot.crop) return 'Nothing growing there to protect.';
+  if (plot.pest === 0) return 'No pests on that bed. Save the spray.';
+  if (state.spray <= 0) return 'No spray left. Buy more in the shop.';
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  state.spray -= 1;
+  plot.pest = 0;
+  return 'Sprayed. The aphids scatter.';
 }
 
-function neighboursOf(index) {
-  const col = index % PLOT_COLS;
-  const row = Math.floor(index / PLOT_COLS);
+/** Roll a harvested item's quality: compost-fed beds shine more often. */
+export function rollQuality(state, plot) {
+  const fed = plot.fertility > 0;
+  const roll = state.rng();
+  if (fed && roll < 0.08) return 2;
+  if (roll < (fed ? 0.33 : 0.05)) return 1;
+  return 0;
+}
+
+/** Harvest a ripe bed into the basket; berry bushes stay and fruit again. */
+export function harvestPlot(state, index) {
+  const plot = state.plots[index];
+  if (!plot.crop) return 'Nothing to harvest there.';
+  if (plot.wilted) return 'That crop wilted. Clear the bed and start again.';
+  if (!isRipe(plot)) return 'Not ripe yet. Water it and give it nights.';
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  const crop = CROP_BY_ID[plot.crop];
+  const quality = rollQuality(state, plot);
+  for (let i = 0; i < crop.yield; i += 1) state.basket.push({ crop: crop.id, quality });
+  state.harvestedTotal += crop.yield;
+  if (crop.id === 'starfruit') {
+    const goal = state.goals.find((g) => g.id === 'starfruit');
+    if (goal) goal.value = 1;
+  }
+  state.gardener.harvesting = 1.1;
+  const star = quality === 2 ? ' A gold-star fruit!' : quality === 1 ? ' A silver-star fruit!' : '';
+  if (crop.trait === 'regrow') {
+    plot.growth = crop.growthDays - 2;
+    plot.pest = 0; plot.dryNights = 0;
+    return `Picked ${crop.name}.${star} The bush will fruit again in two nights.`;
+  }
+  plot.crop = null; plot.growth = 0; plot.pest = 0; plot.dryNights = 0; plot.quality = 0;
+  plot.fertility = Math.max(0, plot.fertility - 1);
+  return `Harvested ${crop.name}.${star} Sell the basket with X.`;
+}
+
+/** Clear a wilted or unwanted bed back to bare soil. */
+export function clearPlot(state, index) {
+  const plot = state.plots[index];
+  if (!plot.crop) return 'That bed is already bare.';
+  if (!spendEnergy(state)) return 'Too tired. End the day with N.';
+  const name = CROP_BY_ID[plot.crop].name;
+  plot.crop = null; plot.growth = 0; plot.pest = 0; plot.wilted = false; plot.dryNights = 0;
+  return `Cleared the ${name}. The bed is ready again.`;
+}
+
+/** Neighbouring plot indices (up/down/left/right) for pests and splashes. */
+export function neighbourIndices(index) {
+  const col = index % COLS; const row = Math.floor(index / COLS);
   const out = [];
   for (const [dc, dr] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-    const c = col + dc;
-    const r = row + dr;
-    if (c >= 0 && c < PLOT_COLS && r >= 0 && r < PLOT_ROWS) out.push(r * PLOT_COLS + c);
+    const c = col + dc; const r = row + dr;
+    if (c >= 0 && c < COLS && r >= 0 && r < ROWS) out.push(r * COLS + c);
   }
   return out;
 }
 
 /**
- * Use the current tool on a plot. Returns an event name for sound and
- * particles: 'plant', 'water', 'harvest', 'clear', or 'denied'.
+ * One night of growth. Watered beds grow at their season rate (faster when
+ * fed, slower under pests or frost); dry beds stall and count toward
+ * wilting. Soil dries by the weather's rate, thirsty crops drink extra,
+ * pests age and spread, and a new infestation may arrive. Returns a report
+ * the morning summary reads aloud.
  */
-export function useTool(state, index) {
-  if (!canAct(state)) {
-    say(state, state.energy <= 0 ? 'You are tired. Press N or End Day to sleep.' : 'The light is fading. End the day.');
-    return 'denied';
-  }
-  const plot = state.plots[index];
-  state.selected = index;
+export function advanceNightGrowth(state) {
+  const season = seasonOfDay(state.day);
+  const sky = weatherById(state.weather);
+  const report = { grew: 0, ripened: [], wilted: [], pests: [], spread: 0 };
 
-  if (state.tool === 'plant') {
-    if (plot.crop) { say(state, 'That bed is already planted.'); return 'denied'; }
-    const cropId = state.seedSel;
-    if (state.seeds[cropId] <= 0) { say(state, `No ${CROP_BY_ID[cropId].name} seeds left. Buy more with B.`); return 'denied'; }
-    state.seeds[cropId] -= 1;
-    plot.crop = cropId;
-    plot.growth = 0;
-    plot.dryDays = 0;
-    plot.wilted = false;
-    plot.plantedDay = state.day;
-    if (state.compostHeld > 0) { plot.compost = true; state.compostHeld -= 1; }
-    spendEffort(state);
-    say(state, `Planted ${CROP_BY_ID[cropId].name}. Water it before you sleep.`);
-    return 'plant';
-  }
-
-  if (state.tool === 'water') {
-    plot.moisture = 2;
-    if (state.upgrades.bigCan) for (const n of neighboursOf(index)) state.plots[n].moisture = Math.max(state.plots[n].moisture, 2);
-    state.gardener.watering = 0.9;
-    spendEffort(state);
-    say(state, state.upgrades.bigCan ? 'A generous splash — neighbours watered too.' : 'Watered. The soil drinks it in.');
-    return 'water';
-  }
-
-  if (state.tool === 'harvest') {
-    if (!isRipe(plot)) { say(state, plot.crop ? 'Not ripe yet. Give it more watered days.' : 'Nothing to harvest here.'); return 'denied'; }
-    const cropId = plot.crop;
-    state.basket[cropId] += 1;
-    state.harvestedTotal += 1;
-    if (cropId === 'pumpkin') state.pumpkinsGrown += 1;
-    state.gardener.harvesting = 0.7;
-    plot.crop = null;
-    plot.growth = 0;
-    plot.wilted = false;
-    spendEffort(state);
-    say(state, `Harvested a ${CROP_BY_ID[cropId].name}. Sell the basket with X.`);
-    return 'harvest';
-  }
-
-  // clear
-  if (!plot.crop && !plot.wilted) { say(state, 'This bed is already clear.'); return 'denied'; }
-  plot.crop = null;
-  plot.growth = 0;
-  plot.wilted = false;
-  plot.compost = false;
-  spendEffort(state);
-  say(state, 'Bed cleared and ready for a new seed.');
-  return 'clear';
-}
-
-/** Sell everything in the basket at today's prices. Returns coins gained. */
-export function sellBasket(state) {
-  const seasonId = seasonOf(state).id;
-  let gained = 0;
-  for (const crop of CROPS) {
-    gained += state.basket[crop.id] * sellPriceToday(crop.id, seasonId);
-    state.basket[crop.id] = 0;
-  }
-  if (gained > 0) {
-    state.coins += gained;
-    state.earnedTotal += gained;
-    say(state, `Sold the harvest for ${gained} coins.`);
-  } else {
-    say(state, 'The basket is empty. Harvest something ripe first.');
-  }
-  return gained;
-}
-
-export function basketValue(state) {
-  const seasonId = seasonOf(state).id;
-  return CROPS.reduce((sum, c) => sum + state.basket[c.id] * sellPriceToday(c.id, seasonId), 0);
-}
-
-/** Buy one seed packet of the selected crop. */
-export function buySeed(state, cropId = state.seedSel) {
-  const crop = CROP_BY_ID[cropId];
-  if (state.coins < crop.seedPrice) { say(state, `Not enough coins for ${crop.name} seeds (${crop.seedPrice}).`); return false; }
-  state.coins -= crop.seedPrice;
-  state.seeds[cropId] += 1;
-  say(state, `Bought a ${crop.name} seed packet.`);
-  return true;
-}
-
-export function buyCompost(state) {
-  if (state.coins < COMPOST_PRICE) { say(state, `Compost costs ${COMPOST_PRICE} coins.`); return false; }
-  state.coins -= COMPOST_PRICE;
-  state.compostHeld += 1;
-  say(state, 'Compost ready: your next planting grows faster.');
-  return true;
-}
-
-export function buyBigCan(state) {
-  if (state.upgrades.bigCan) { say(state, 'You already own the Big Copper Can.'); return false; }
-  if (state.coins < BIG_CAN_PRICE) { say(state, `The Big Copper Can costs ${BIG_CAN_PRICE} coins.`); return false; }
-  state.coins -= BIG_CAN_PRICE;
-  state.upgrades.bigCan = true;
-  say(state, 'The Big Copper Can waters neighbouring beds too.');
-  return true;
-}
-
-/**
- * Sleep: watered crops grow, dry ones stall and eventually wilt, the weather
- * and season turn, and energy returns. Returns a short night report.
- */
-export function endDay(state) {
-  if (state.mode !== 'play') return [];
-  const seasonId = seasonOf(state).id;
-  const report = [];
-  let grew = 0;
-  let ripened = 0;
-  let wilted = 0;
-
-  for (const plot of state.plots) {
+  for (let i = 0; i < state.plots.length; i += 1) {
+    const plot = state.plots[i];
     if (!plot.crop || plot.wilted) continue;
-    if (state.weather === 'rain') plot.moisture = 2;
+    const crop = CROP_BY_ID[plot.crop];
+    const wasRipe = isRipe(plot);
+
     if (plot.moisture > 0) {
-      let rate = growthRate(plot.crop, seasonId);
-      if (state.weather === 'frost' && plot.moisture < 2) rate *= 0.5;
-      if (plot.compost) { rate += 0.5; plot.compost = false; }
-      const wasRipe = isRipe(plot);
-      plot.growth += rate;
-      plot.dryDays = 0;
-      grew += 1;
-      if (!wasRipe && isRipe(plot)) ripened += 1;
+      let rate = seasonGrowthRate(plot.crop, season.id) * sky.growthMult;
+      if (plot.fertility > 0) rate *= 1.4;
+      if (plot.pest > 0) rate *= 0.5;
+      if (state.weather === 'frost' && plot.moisture < 2 && crop.trait !== 'hardy') rate *= 0.5;
+      plot.growth = Math.min(crop.growthDays, plot.growth + rate);
+      plot.dryNights = 0;
+      if (rate > 0) { report.grew += 1; plot.pop = 1; }
     } else {
-      plot.dryDays += 1;
-      if (plot.dryDays >= 2) { plot.wilted = true; wilted += 1; }
+      plot.dryNights += 1;
+      if (plot.dryNights >= 2) {
+        plot.wilted = true;
+        report.wilted.push(crop.name);
+      }
     }
-    plot.moisture = Math.max(0, plot.moisture - (state.weather === 'heat' ? 2 : 1));
+
+    const drink = sky.dryRate + (crop.trait === 'thirsty' ? 1 : 0);
+    plot.moisture = Math.max(0, plot.moisture - drink);
+    if (plot.fertility > 0) plot.fertility -= 1;
+
+    if (plot.pest > 0) {
+      plot.pest += 1;
+      if (plot.pest === 2) {
+        for (const n of neighbourIndices(i)) {
+          const near = state.plots[n];
+          if (near.crop && !near.wilted && near.pest === 0) { near.pest = 1; report.spread += 1; break; }
+        }
+      }
+      if (plot.pest >= 4 && !plot.wilted) {
+        plot.wilted = true;
+        report.wilted.push(`${crop.name} (pests)`);
+      }
+    }
+    if (!wasRipe && isRipe(plot)) report.ripened.push(crop.name);
   }
 
-  if (grew) report.push(`${grew} crop${grew === 1 ? '' : 's'} grew overnight.`);
-  if (ripened) report.push(`${ripened} ripened — look for the glow.`);
-  if (wilted) report.push(`${wilted} wilted from thirst. Clear and replant.`);
-  if (!report.length) report.push('A quiet night in the hollow.');
-
-  const seasonBefore = seasonIndexOfDay(state.day);
-  state.day += 1;
-  state.energy = MAX_ENERGY;
-  state.clockMin = DAY_START_MIN;
-
-  if (state.day > TOTAL_DAYS) {
-    finishYear(state);
-    return report;
+  // A fresh infestation drifts in on the night air, unless the scarecrow stands.
+  if (!state.upgrades.scarecrow && state.rng() < 0.22) {
+    const growing = state.plots
+      .map((p, i) => (p.crop && !p.wilted && p.pest === 0 ? i : -1))
+      .filter((i) => i >= 0);
+    if (growing.length > 0) {
+      const hit = growing[Math.floor(state.rng() * growing.length)];
+      state.plots[hit].pest = 1;
+      report.pests.push(CROP_BY_ID[state.plots[hit].crop].name);
+    }
   }
-
-  rollWeather(state);
-  const seasonAfter = seasonIndexOfDay(state.day);
-  if (seasonAfter !== seasonBefore) {
-    state.banner = `${SEASONS[seasonAfter].name} arrives in Sunpatch Hollow`;
-    state.bannerUntil = state.time + 3.2;
-    report.push(`The season turns: ${SEASONS[seasonAfter].name} is here.`);
-  }
-  say(state, `Day ${state.day} — ${seasonOf(state).name}, ${WEATHER[state.weather].name}. ${WEATHER[state.weather].note}`);
-  state.lastNight = report;
   return report;
 }
 
-/** Score the year and settle the win: every goal met means Master Gardener. */
-export function finishYear(state) {
-  const goalsMet = GOALS.filter((g) => g.read(state) >= g.target).length;
-  state.score = state.earnedTotal + state.harvestedTotal * 5 + goalsMet * 50 + state.coins;
-  state.won = goalsMet === GOALS.length;
-  state.mode = 'over';
-  say(state, state.won ? 'Every goal met. You are a Master Gardener of the Hollow.' : 'The year ends. The hollow thanks you for tending it.');
+/** Dawn: the sky waters what it waters, the sprinkler tops up, energy returns. */
+export function applyDawnWeather(state) {
+  const sky = weatherById(state.weather);
+  for (const plot of state.plots) {
+    if (plot.locked) continue;
+    if (sky.dawnMoisture > 0) plot.moisture = Math.min(MAX_MOISTURE, plot.moisture + sky.dawnMoisture);
+    if (state.upgrades.sprinkler && plot.crop) plot.moisture = Math.min(MAX_MOISTURE, plot.moisture + 1);
+  }
 }
 
-export function goalsProgress(state) {
-  return GOALS.map((g) => ({ ...g, value: Math.min(g.read(state), g.target), done: g.read(state) >= g.target }));
+/** Whether the year is over (past Day 40) and a new year should begin. */
+export function yearFinished(state) {
+  return state.day > TOTAL_DAYS;
 }
 
-export { DAYS_PER_SEASON, TOTAL_DAYS };
+/** Refresh the goal counters from the year's tallies. */
+export function refreshGoals(state) {
+  for (const goal of state.goals) {
+    if (goal.id === 'earn') goal.value = Math.min(goal.target, state.earnedTotal);
+    if (goal.id === 'orders') goal.value = Math.min(goal.target, state.ordersDone);
+    if (goal.id === 'winter') goal.value = Math.min(goal.target, state.day);
+  }
+}
+
+/** True when all four of the year's goals are met. */
+export function allGoalsMet(state) {
+  refreshGoals(state);
+  return state.goals.every((g) => g.value >= g.target);
+}
